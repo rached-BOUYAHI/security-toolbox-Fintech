@@ -1,0 +1,348 @@
+version: '3.8'
+
+# ============================================
+# KYPO Security Toolbox - Docker Compose
+# ============================================
+# All-in-one security scanning platform
+# Integrates 15+ tools with DefectDojo
+# ============================================
+
+networks:
+  toolbox-network:
+    driver: bridge
+  db-network:
+    driver: bridge
+
+volumes:
+  postgres-data:
+  defectdojo-media:
+  sonarqube-data:
+  sonarqube-extensions:
+  sonarqube-logs:
+  redis-data:
+  zap-data:
+  trivy-cache:
+
+services:
+  # ==========================================
+  # DATABASE LAYER
+  # ==========================================
+  
+  postgres:
+    image: postgres:15-alpine
+    container_name: security-postgres
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme123!}
+      POSTGRES_MULTIPLE_DATABASES: defectdojo,sonarqube
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./scripts/create-multiple-postgresql-databases.sh:/docker-entrypoint-initdb.d/create-multiple-postgresql-databases.sh:ro
+    networks:
+      - db-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: security-redis
+    volumes:
+      - redis-data:/data
+    networks:
+      - toolbox-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ==========================================
+  # GOVERNANCE - DefectDojo
+  # ==========================================
+
+  defectdojo-uwsgi:
+    image: defectdojo/defectdojo-django:2.33.5
+    container_name: defectdojo-uwsgi
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      DD_DATABASE_URL: postgresql://defectdojo:${DD_DB_PASSWORD:-defectdojo}@postgres:5432/defectdojo
+      DD_CELERY_BROKER_URL: redis://redis:6379/0
+      DD_SECRET_KEY: ${DD_SECRET_KEY:-hhZCp@D28z!n@NED*yB!ROMt+WzsY*Vy}
+      DD_CREDENTIAL_AES_256_KEY: ${DD_CREDENTIAL_AES_256_KEY:-&zp2ANUG9RSa&*4i4m^&$qQ*Ep1NWF*7}
+      DD_ALLOWED_HOSTS: '*'
+      DD_DEBUG: 'False'
+      DD_ADMIN_USER: ${DD_ADMIN_USER:-admin}
+      DD_ADMIN_PASSWORD: ${DD_ADMIN_PASSWORD:-admin}
+      DD_ADMIN_EMAIL: ${DD_ADMIN_EMAIL:-admin@defectdojo.local}
+      DD_INITIALIZE: 'true'
+    volumes:
+      - defectdojo-media:/app/media
+    networks:
+      - toolbox-network
+      - db-network
+    restart: unless-stopped
+    command: /wait-for-it.sh postgres:5432 -- uwsgi --ini /app/uwsgi.ini
+
+  defectdojo-nginx:
+    image: defectdojo/defectdojo-nginx:2.33.5
+    container_name: defectdojo-nginx
+    depends_on:
+      - defectdojo-uwsgi
+    ports:
+      - "8080:8080"
+    volumes:
+      - defectdojo-media:/usr/share/nginx/html/media
+    networks:
+      - toolbox-network
+    restart: unless-stopped
+
+  defectdojo-celery-beat:
+    image: defectdojo/defectdojo-django:2.33.5
+    container_name: defectdojo-celery-beat
+    depends_on:
+      - postgres
+      - redis
+      - defectdojo-uwsgi
+    environment:
+      DD_DATABASE_URL: postgresql://defectdojo:${DD_DB_PASSWORD:-defectdojo}@postgres:5432/defectdojo
+      DD_CELERY_BROKER_URL: redis://redis:6379/0
+      DD_SECRET_KEY: ${DD_SECRET_KEY:-hhZCp@D28z!n@NED*yB!ROMt+WzsY*Vy}
+    networks:
+      - toolbox-network
+      - db-network
+    restart: unless-stopped
+    command: celery -A dojo beat -l INFO --scheduler django_celery_beat.schedulers:DatabaseScheduler
+
+  defectdojo-celery-worker:
+    image: defectdojo/defectdojo-django:2.33.5
+    container_name: defectdojo-celery-worker
+    depends_on:
+      - postgres
+      - redis
+      - defectdojo-uwsgi
+    environment:
+      DD_DATABASE_URL: postgresql://defectdojo:${DD_DB_PASSWORD:-defectdojo}@postgres:5432/defectdojo
+      DD_CELERY_BROKER_URL: redis://redis:6379/0
+      DD_SECRET_KEY: ${DD_SECRET_KEY:-hhZCp@D28z!n@NED*yB!ROMt+WzsY*Vy}
+    volumes:
+      - defectdojo-media:/app/media
+    networks:
+      - toolbox-network
+      - db-network
+    restart: unless-stopped
+    command: celery -A dojo worker -l INFO -E
+
+  # ==========================================
+  # CODE & CI SECURITY - SonarQube
+  # ==========================================
+
+  sonarqube:
+    image: sonarqube:10.4-community
+    container_name: sonarqube
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      SONAR_JDBC_URL: jdbc:postgresql://postgres:5432/sonarqube
+      SONAR_JDBC_USERNAME: sonarqube
+      SONAR_JDBC_PASSWORD: ${SONAR_DB_PASSWORD:-sonarqube}
+    ports:
+      - "9000:9000"
+    volumes:
+      - sonarqube-data:/opt/sonarqube/data
+      - sonarqube-extensions:/opt/sonarqube/extensions
+      - sonarqube-logs:/opt/sonarqube/logs
+    networks:
+      - toolbox-network
+      - db-network
+    restart: unless-stopped
+    ulimits:
+      nofile:
+        soft: 131072
+        hard: 131072
+      nproc:
+        soft: 8192
+        hard: 8192
+
+  # ==========================================
+  # API & WEB SECURITY - OWASP ZAP
+  # ==========================================
+
+  zap:
+    image: owasp/zap2docker-stable:2.14.0
+    container_name: owasp-zap
+    ports:
+      - "8081:8080"
+      - "8090:8090"
+    volumes:
+      - zap-data:/zap/wrk
+    networks:
+      - toolbox-network
+    restart: unless-stopped
+    command: zap.sh -daemon -host 0.0.0.0 -port 8080 -config api.addrs.addr.name=.* -config api.addrs.addr.regex=true -config api.disablekey=true
+
+  # ==========================================
+  # CONTAINER SECURITY - Trivy Server
+  # ==========================================
+
+  trivy:
+    image: aquasec/trivy:latest
+    container_name: trivy-server
+    ports:
+      - "8082:8080"
+    volumes:
+      - trivy-cache:/root/.cache
+    networks:
+      - toolbox-network
+    restart: unless-stopped
+    command: server --listen 0.0.0.0:8080
+
+  # ==========================================
+  # UTILITY CONTAINERS (Tools as Services)
+  # ==========================================
+
+  # Semgrep - SAST scanner
+  semgrep:
+    image: returntocorp/semgrep:latest
+    container_name: semgrep
+    volumes:
+      - ./reports:/reports
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - toolbox-network
+    restart: "no"
+    entrypoint: ["tail", "-f", "/dev/null"]
+
+  # Nuclei - Vulnerability scanner
+  nuclei:
+    image: projectdiscovery/nuclei:latest
+    container_name: nuclei
+    volumes:
+      - ./reports:/reports
+      - ./config/nuclei:/root/.config/nuclei
+    networks:
+      - toolbox-network
+    restart: "no"
+    entrypoint: ["tail", "-f", "/dev/null"]
+
+  # Checkov - IaC scanner
+  checkov:
+    image: bridgecrew/checkov:latest
+    container_name: checkov
+    volumes:
+      - ./reports:/reports
+    networks:
+      - toolbox-network
+    restart: "no"
+    entrypoint: ["tail", "-f", "/dev/null"]
+
+  # Gitleaks - Secret scanner
+  gitleaks:
+    image: zricethezav/gitleaks:latest
+    container_name: gitleaks
+    volumes:
+      - ./reports:/reports
+    networks:
+      - toolbox-network
+    restart: "no"
+    entrypoint: ["tail", "-f", "/dev/null"]
+
+  # Grype - Vulnerability scanner
+  grype:
+    image: anchore/grype:latest
+    container_name: grype
+    volumes:
+      - ./reports:/reports
+      - trivy-cache:/root/.cache
+    networks:
+      - toolbox-network
+    restart: "no"
+    entrypoint: ["tail", "-f", "/dev/null"]
+
+  # Syft - SBOM generator
+  syft:
+    image: anchore/syft:latest
+    container_name: syft
+    volumes:
+      - ./reports:/reports
+    networks:
+      - toolbox-network
+    restart: "no"
+    entrypoint: ["tail", "-f", "/dev/null"]
+
+  # Dependency-Check
+  dependency-check:
+    image: owasp/dependency-check:9.0.9
+    container_name: dependency-check
+    volumes:
+      - ./reports:/report
+      - ./data/dependency-check:/usr/share/dependency-check/data
+    networks:
+      - toolbox-network
+    restart: "no"
+    entrypoint: ["tail", "-f", "/dev/null"]
+
+  # ==========================================
+  # MANAGEMENT & MONITORING
+  # ==========================================
+
+  # Portainer - Container management UI
+  portainer:
+    image: portainer/portainer-ce:latest
+    container_name: portainer
+    ports:
+      - "9443:9443"
+      - "8000:8000"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./data/portainer:/data
+    networks:
+      - toolbox-network
+    restart: unless-stopped
+    command: --admin-password='${PORTAINER_PASSWORD:-$2y$05$qvrkVd.LJU4p8MH3p7f5U.x7.w7w1MZbNmXjZQfKCN5W5z0w5g5Fy}'
+
+  # Watchtower - Auto-update containers
+  watchtower:
+    image: containrrr/watchtower:latest
+    container_name: watchtower
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      WATCHTOWER_CLEANUP: "true"
+      WATCHTOWER_SCHEDULE: "0 0 4 * * *"  # 4 AM daily
+      WATCHTOWER_NOTIFICATIONS: "email"
+      WATCHTOWER_NOTIFICATION_EMAIL_FROM: ${WATCHTOWER_EMAIL_FROM:-watchtower@security-toolbox.local}
+      WATCHTOWER_NOTIFICATION_EMAIL_TO: ${WATCHTOWER_EMAIL_TO:-admin@security-toolbox.local}
+    networks:
+      - toolbox-network
+    restart: unless-stopped
+
+  # ==========================================
+  # NGINX REVERSE PROXY (Main Entry Point)
+  # ==========================================
+
+  nginx-proxy:
+    image: nginx:alpine
+    container_name: nginx-main-proxy
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/ssl:/etc/nginx/ssl:ro
+    networks:
+      - toolbox-network
+    depends_on:
+      - defectdojo-nginx
+      - sonarqube
+      - zap
+    restart: unless-stopped

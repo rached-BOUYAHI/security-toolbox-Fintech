@@ -1,0 +1,370 @@
+# ============================================
+# Security Toolbox - GitLab CI Template
+# ============================================
+# Comprehensive security scanning pipeline
+# Integrates all tools and uploads to DefectDojo
+# ============================================
+
+variables:
+  # Security Toolbox URL
+  SECURITY_TOOLBOX_URL: "http://your-security-toolbox-ip"
+  DEFECTDOJO_URL: "${SECURITY_TOOLBOX_URL}/defectdojo"
+  
+  # DefectDojo API Configuration
+  DEFECTDOJO_API_TOKEN: "${DEFECTDOJO_TOKEN}"  # Set this in GitLab CI/CD variables
+  DEFECTDOJO_PRODUCT_ID: "1"  # Update with your product ID
+  DEFECTDOJO_ENGAGEMENT_ID: "1"  # Update with your engagement ID
+  
+  # Scan configuration
+  SCAN_TYPE: "Auto"
+  ACTIVE_SCAN: "true"
+  VERIFIED: "false"
+
+stages:
+  - prepare
+  - sast
+  - secrets
+  - dependencies
+  - sbom
+  - iac
+  - containers
+  - api
+  - aggregate
+
+# ==========================================
+# PREPARE STAGE
+# ==========================================
+
+prepare:environment:
+  stage: prepare
+  image: alpine:latest
+  script:
+    - echo "Starting security scans for ${CI_PROJECT_NAME}"
+    - echo "Pipeline ID ${CI_PIPELINE_ID}"
+    - echo "Commit ${CI_COMMIT_SHORT_SHA}"
+    - mkdir -p reports
+  artifacts:
+    paths:
+      - reports/
+    expire_in: 1 week
+
+# ==========================================
+# SAST - Static Application Security Testing
+# ==========================================
+
+sast:semgrep:
+  stage: sast
+  image: returntocorp/semgrep:latest
+  script:
+    - semgrep scan --config=auto --json --output=reports/semgrep.json || true
+    - semgrep scan --config=auto --sarif --output=reports/semgrep.sarif || true
+  artifacts:
+    reports:
+      sast: reports/semgrep.sarif
+    paths:
+      - reports/semgrep.json
+      - reports/semgrep.sarif
+  allow_failure: true
+
+sast:bandit:
+  stage: sast
+  image: cytopia/bandit:latest
+  script:
+    - bandit -r . -f json -o reports/bandit.json || true
+    - bandit -r . -f xml -o reports/bandit.xml || true
+  artifacts:
+    paths:
+      - reports/bandit.json
+      - reports/bandit.xml
+  only:
+    changes:
+      - "**/*.py"
+  allow_failure: true
+
+sast:sonarqube:
+  stage: sast
+  image: sonarsource/sonar-scanner-cli:latest
+  variables:
+    SONAR_HOST_URL: "${SECURITY_TOOLBOX_URL}:9000"
+    SONAR_TOKEN: "${SONARQUBE_TOKEN}"  # Set in GitLab CI/CD variables
+  script:
+    - sonar-scanner
+      -Dsonar.projectKey=${CI_PROJECT_NAME}
+      -Dsonar.sources=.
+      -Dsonar.host.url=${SONAR_HOST_URL}
+      -Dsonar.login=${SONAR_TOKEN}
+  allow_failure: true
+  only:
+    - main
+    - master
+    - develop
+
+# ==========================================
+# SECRETS DETECTION
+# ==========================================
+
+secrets:gitleaks:
+  stage: secrets
+  image: zricethezav/gitleaks:latest
+  script:
+    - gitleaks detect --source . --report-format json --report-path reports/gitleaks.json --verbose || true
+    - gitleaks detect --source . --report-format sarif --report-path reports/gitleaks.sarif --verbose || true
+  artifacts:
+    reports:
+      secret_detection: reports/gitleaks.sarif
+    paths:
+      - reports/gitleaks.json
+      - reports/gitleaks.sarif
+  allow_failure: true
+
+secrets:detect-secrets:
+  stage: secrets
+  image: python:3.11-slim
+  before_script:
+    - pip install detect-secrets
+  script:
+    - detect-secrets scan --all-files --force-use-all-plugins > reports/detect-secrets.json || true
+  artifacts:
+    paths:
+      - reports/detect-secrets.json
+  allow_failure: true
+
+# ==========================================
+# DEPENDENCY SCANNING
+# ==========================================
+
+dependencies:dependency-check:
+  stage: dependencies
+  image: owasp/dependency-check:latest
+  script:
+    - |
+      /usr/share/dependency-check/bin/dependency-check.sh \
+        --scan . \
+        --format JSON \
+        --format HTML \
+        --out reports/ \
+        --project "${CI_PROJECT_NAME}" \
+        --enableExperimental || true
+  artifacts:
+    paths:
+      - reports/dependency-check-report.json
+      - reports/dependency-check-report.html
+  allow_failure: true
+
+dependencies:grype:
+  stage: dependencies
+  image: anchore/grype:latest
+  script:
+    - grype dir:. -o json > reports/grype.json || true
+    - grype dir:. -o sarif > reports/grype.sarif || true
+  artifacts:
+    paths:
+      - reports/grype.json
+      - reports/grype.sarif
+  allow_failure: true
+
+# ==========================================
+# SBOM GENERATION
+# ==========================================
+
+sbom:syft:
+  stage: sbom
+  image: anchore/syft:latest
+  script:
+    - syft dir:. -o cyclonedx-json > reports/sbom-cyclonedx.json || true
+    - syft dir:. -o spdx-json > reports/sbom-spdx.json || true
+  artifacts:
+    paths:
+      - reports/sbom-cyclonedx.json
+      - reports/sbom-spdx.json
+  allow_failure: true
+
+# ==========================================
+# INFRASTRUCTURE AS CODE
+# ==========================================
+
+iac:checkov:
+  stage: iac
+  image: bridgecrew/checkov:latest
+  script:
+    - checkov -d . --framework terraform --output json --output-file reports/checkov.json || true
+    - checkov -d . --framework terraform --output sarif --output-file reports/checkov.sarif || true
+  artifacts:
+    paths:
+      - reports/checkov.json
+      - reports/checkov.sarif
+  only:
+    changes:
+      - "**/*.tf"
+      - "**/*.yaml"
+      - "**/*.yml"
+  allow_failure: true
+
+iac:terraform-compliance:
+  stage: iac
+  image: eerkunt/terraform-compliance:latest
+  script:
+    - terraform-compliance -f . -p . || true
+  only:
+    changes:
+      - "**/*.tf"
+  allow_failure: true
+
+# ==========================================
+# CONTAINER SCANNING
+# ==========================================
+
+container:trivy:
+  stage: containers
+  image: aquasec/trivy:latest
+  services:
+    - docker:dind
+  variables:
+    DOCKER_HOST: tcp://docker:2376
+    DOCKER_TLS_CERTDIR: "/certs"
+  script:
+    - |
+      if [ -f Dockerfile ]; then
+        trivy image --format json --output reports/trivy.json ${CI_REGISTRY_IMAGE}:${CI_COMMIT_SHORT_SHA} || true
+        trivy image --format sarif --output reports/trivy.sarif ${CI_REGISTRY_IMAGE}:${CI_COMMIT_SHORT_SHA} || true
+      fi
+  artifacts:
+    paths:
+      - reports/trivy.json
+      - reports/trivy.sarif
+  only:
+    changes:
+      - Dockerfile
+  allow_failure: true
+
+container:dockle:
+  stage: containers
+  image: goodwithtech/dockle:latest
+  services:
+    - docker:dind
+  script:
+    - |
+      if [ -f Dockerfile ]; then
+        dockle --format json --output reports/dockle.json ${CI_REGISTRY_IMAGE}:${CI_COMMIT_SHORT_SHA} || true
+      fi
+  artifacts:
+    paths:
+      - reports/dockle.json
+  only:
+    changes:
+      - Dockerfile
+  allow_failure: true
+
+# ==========================================
+# API TESTING
+# ==========================================
+
+api:schemathesis:
+  stage: api
+  image: schemathesis/schemathesis:latest
+  script:
+    - |
+      if [ -f openapi.yaml ] || [ -f openapi.json ]; then
+        schemathesis run openapi.yaml --checks all --junit-xml reports/schemathesis.xml || true
+      fi
+  artifacts:
+    paths:
+      - reports/schemathesis.xml
+  only:
+    variables:
+      - $API_SPEC_FILE
+  allow_failure: true
+
+api:nuclei:
+  stage: api
+  image: projectdiscovery/nuclei:latest
+  script:
+    - |
+      if [ -n "${TARGET_URL}" ]; then
+        nuclei -u ${TARGET_URL} -json -o reports/nuclei.json || true
+      fi
+  artifacts:
+    paths:
+      - reports/nuclei.json
+  only:
+    variables:
+      - $TARGET_URL
+  allow_failure: true
+
+# ==========================================
+# AGGREGATE & UPLOAD TO DEFECTDOJO
+# ==========================================
+
+aggregate:defectdojo:
+  stage: aggregate
+  image: curlimages/curl:latest
+  script:
+    - |
+      # Function to upload scan results to DefectDojo
+      upload_to_defectdojo() {
+        local scan_file=$1
+        local scan_type=$2
+        
+        if [ -f "reports/${scan_file}" ]; then
+          echo "Uploading ${scan_file} to DefectDojo..."
+          curl -X POST "${DEFECTDOJO_URL}/api/v2/import-scan/" \
+            -H "Authorization: Token ${DEFECTDOJO_API_TOKEN}" \
+            -F "file=@reports/${scan_file}" \
+            -F "scan_type=${scan_type}" \
+            -F "engagement=${DEFECTDOJO_ENGAGEMENT_ID}" \
+            -F "active=${ACTIVE_SCAN}" \
+            -F "verified=${VERIFIED}" \
+            -F "close_old_findings=true" \
+            -F "push_to_jira=false" || echo "Failed to upload ${scan_file}"
+        fi
+      }
+      
+      # Upload all scan results
+      upload_to_defectdojo "semgrep.json" "Semgrep JSON Report"
+      upload_to_defectdojo "bandit.json" "Bandit Scan"
+      upload_to_defectdojo "gitleaks.json" "Gitleaks Scan"
+      upload_to_defectdojo "dependency-check-report.json" "Dependency Check Scan"
+      upload_to_defectdojo "grype.json" "Anchore Grype"
+      upload_to_defectdojo "sbom-cyclonedx.json" "CycloneDX Scan"
+      upload_to_defectdojo "checkov.json" "Checkov Scan"
+      upload_to_defectdojo "trivy.json" "Trivy Scan"
+      upload_to_defectdojo "dockle.json" "Dockle Scan"
+      
+      echo "All scans uploaded to DefectDojo!"
+  dependencies:
+    - sast:semgrep
+    - sast:bandit
+    - secrets:gitleaks
+    - dependencies:dependency-check
+    - dependencies:grype
+    - sbom:syft
+    - iac:checkov
+    - container:trivy
+    - container:dockle
+  allow_failure: true
+
+# ==========================================
+# SUMMARY REPORT
+# ==========================================
+
+summary:report:
+  stage: aggregate
+  image: alpine:latest
+  script:
+    - |
+      echo "========================================" > reports/summary.txt
+      echo "Security Scan Summary" >> reports/summary.txt
+      echo "========================================" >> reports/summary.txt
+      echo "Project: ${CI_PROJECT_NAME}" >> reports/summary.txt
+      echo "Commit: ${CI_COMMIT_SHORT_SHA}" >> reports/summary.txt
+      echo "Pipeline: ${CI_PIPELINE_ID}" >> reports/summary.txt
+      echo "Date: $(date)" >> reports/summary.txt
+      echo "" >> reports/summary.txt
+      echo "Scans Completed:" >> reports/summary.txt
+      ls -lh reports/ >> reports/summary.txt
+      cat reports/summary.txt
+  artifacts:
+    paths:
+      - reports/summary.txt
+  dependencies:
+    - prepare:environment
